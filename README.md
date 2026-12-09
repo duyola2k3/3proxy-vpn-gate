@@ -1,5 +1,12 @@
 # 3proxy + VPN Gate + V2Ray trong 1 Docker — đổi IP ra ngoài, web đổi chế độ/server, bot báo lưu lượng 10 phút/lần
 
+**Phiên bản: v2.1.0**
+
+Changelog:
+- **v2.1.0** — Thêm Cloudflare Tunnel (profile `tunnel`) để mở web 8080 ra Internet mà không cần mở port router. Chỉ tunnel web, không tunnel proxy 3128/1080.
+- **v2.0.0** — Gộp V2Ray vào cùng docker với VPN Gate: 3 chế độ vpn / v2ray / direct, chỉ 1 chạy tại 1 thời điểm.
+- **v1.0.0** — 3proxy + VPN Gate (OpenVPN), web đổi server, bot Telegram báo lưu lượng 10 phút/lần.
+
 ```
 Người dùng --(3128 HTTP / 1080 SOCKS5)--> 3proxy --> VPN Gate (OpenVPN, tun0)
                                                     / V2Ray (socks 127.0.0.1:10808)
@@ -45,6 +52,8 @@ nano .env
 | `NOTIFY_INTERVAL` | không | Mặc định `600` giây = 10 phút |
 | `VPNGATE_API_URL` | không | Mặc định `https://www.vpngate.net/api/iphone/` |
 | `SUB_URL` | không | Link subscription V2Ray, tự tải lúc khởi động |
+| `TUNNEL_TOKEN` | không | Token Cloudflare Tunnel, chỉ dùng khi muốn mở web ra Internet (xem mục 9). Để trống thì không bật tunnel |
+| `TUNNEL_HOSTNAME` | không | Hostname public của web (vd `vpn-gate.duyola.indevs.in`), chỉ để ghi nhớ, cấu hình thật ở dashboard Cloudflare |
 
 **Lưu ý về `/dev/net/tun`:** OpenVPN cần thiết bị tun trong container. Hầu hết VPS KVM đều có sẵn. VPS OpenVZ / LXC có thể không cho tạo tun — lúc đó chế độ VPN Gate không chạy được (chế độ V2Ray và Direct vẫn chạy bình thường). Kiểm tra nhanh trên VPS: `ls /dev/net/tun` — có file là được.
 
@@ -60,6 +69,8 @@ docker compose logs -f
 ```
 
 Chạy xong sẽ thấy `Da san sang: 3proxy 3128/1080 -> VPN Gate / V2Ray / Direct.` và Telegram nhận tin `✅ 3proxy + VPN Gate + V2Ray da khoi dong` (nếu đã đặt token).
+
+Muốn mở web ra Internet qua Cloudflare Tunnel (không cần mở port router) thì xem mục 9 — chạy thêm `docker compose --profile tunnel up -d` sau khi đã điền `TUNNEL_TOKEN` trong `.env`. Không bật tunnel thì cứ chạy `docker compose up -d` như trên là đủ, web vẫn vào được trong LAN qua `http://192.168.1.20:8080`.
 
 ```bash
 # Kiểm tra
@@ -154,9 +165,90 @@ Muốn chép sẵn server từ trước: copy `servers.example.json` thành `dat
 
 ## 8. Bảo mật
 
-- File `.env` chứa mật khẩu + token, **đừng up lên GitHub, đừng gửi qua chat**. Đã có `.gitignore` chặn sẵn.
+- File `.env` chứa mật khẩu + token, **đừng up lên GitHub, đừng gửi qua chat**. Đã có `.gitignore` chặn sẵn. Token Cloudflare Tunnel (`TUNNEL_TOKEN`) cũng là bí mật như `BOT_TOKEN` — ai có token này là mở được tunnel tới web của bạn.
 - Link V2Ray chứa UUID/mật khẩu, file `.ovpn` riêng có thể chứa mật khẩu/chứng chỉ — chỉ dán vào web, **đừng gửi qua chat hay Telegram**.
 - Đặt `WEB_PASSWORD` vì web mở cổng 8080. Không đặt thì ai cũng mở được web và đổi chế độ/server của bạn.
 - **VPN Gate là VPN miễn phí công cộng**: tốc độ không ổn định, IP có thể bị nhiều người dùng chung, server có thể biến mất bất cứ lúc nào. Không dùng cho tài khoản quan trọng, ngân hàng, hay dữ liệu nhạy cảm. Chỉ dùng để đổi IP lướt web / chạy proxy thông thường.
 - Muốn đổi mật khẩu proxy: sửa `PROXY_PASSWORD` trong `.env` rồi `docker compose up -d --build` (3proxy đọc lại config lúc restart).
 - Dừng hẳn: `docker compose down`
+
+## 9. Truy cập web từ ngoài qua Cloudflare Tunnel
+
+Trong LAN bạn vào web bằng `http://192.168.1.20:8080` là được, nhưng từ ngoài Internet thì không vào được vì phải mở port forward trên router. Cloudflare Tunnel (cloudflared, miễn phí) giải quyết việc này: nó tạo 1 đường hầm từ container ra Cloudflare, bạn mở web bằng tên miền `https://...` từ bất cứ đâu, không cần mở port nào trên router.
+
+**Lưu ý quan trọng:** Cloudflare Tunnel miễn phí **chỉ chạy HTTP/WS** nên **chỉ tunnel web 8080**, **KHÔNG tunnel cổng proxy 3128/1080**. Proxy vẫn dùng như cũ: trong LAN thì `192.168.1.20:3128` / `:1080`, ngoài Internet muốn dùng proxy thì vẫn cần IP VPS + mở port như trước. Tunnel này chỉ để mở web đổi chế độ/server từ xa.
+
+### 9.1. Tạo tunnel và lấy token (làm 1 lần)
+
+1. Vào Cloudflare Zero Trust dashboard: `https://one.dash.cloudflare.com` (đăng nhập tài khoản Cloudflare của bạn) > **Networks > Tunnels** > **Create a tunnel** > chọn **Cloudflared** > đặt tên tunnel (ví dụ `3proxy-vpn-gate`) > **Save**.
+2. Ở bước **Install and run a connector**, Cloudflare hiện 1 lệnh có chứa token (dạng `eyJh...`). **Chỉ copy phần token** (chuỗi bắt đầu bằng `eyJh`, không copy cả lệnh). Token này là bí mật — đừng gửi qua chat, đừng up lên GitHub.
+3. Dán token vào `.env` (trên VM Ubuntu):
+   ```bash
+   nano .env
+   # TUNNEL_TOKEN=eyJh...
+   ```
+   Ghi thêm `TUNNEL_HOSTNAME` vào `.env` để ghi nhớ tên miền sẽ dùng (ví dụ `vpn-gate.duyola.indevs.in`) — biến này chỉ để ghi chú, cloudflared chạy bằng token nên không cần nó trong lệnh chạy.
+4. Vẫn ở dashboard, chuyển sang tab **Public Hostname** > **Add a public hostname**:
+   - **Subdomain**: ví dụ `vpn-gate`
+   - **Domain**: chọn domain đã đưa về Cloudflare (ví dụ `duyola.indevs.in`)
+   - **Service Type**: `HTTP`
+   - **URL**: `proxy-vpn-gate:8080` — **phải đúng tên service trong `docker-compose.yml`**, KHÔNG dùng `localhost` hay `192.168.1.20`, vì cloudflared chạy trong cùng network Docker và gọi web qua tên service nội bộ.
+   - Bấm **Save**.
+
+### 9.2. Bật tunnel
+
+```bash
+cd 3proxy-vpn-gate
+docker compose --profile tunnel up -d
+docker compose logs -f cloudflared
+```
+
+Thấy dòng `Registered tunnel connection` / `Connection registered` là tunnel đã nối thành công.
+
+### 9.3. Dùng web qua tunnel
+
+Mở từ bất cứ đâu (điện thoại 4G, máy khác, ngoài Internet):
+
+```
+https://<subdomain>.<domain>
+```
+
+Ví dụ: `https://vpn-gate.duyola.indevs.in` — vẫn đăng nhập `admin` / `WEB_PASSWORD` như bình thường. **Vẫn cần `WEB_PASSWORD` vì web giờ đã public ra Internet**, không đặt mật khẩu là ai cũng mở được web và đổi chế độ/server của bạn.
+
+### 9.4. Tắt tunnel
+
+```bash
+docker compose stop cloudflared
+# hoặc tắt hẳn cả tunnel lẫn proxy:
+docker compose --profile tunnel down
+```
+
+Muốn về chỉ dùng trong LAN thì chạy lại như cũ, không có profile:
+
+```bash
+docker compose up -d
+```
+
+### 9.5. Không có domain / muốn thử nhanh (quick tunnel)
+
+Không cần tài khoản Cloudflare, không cần tạo tunnel ở dashboard — chạy 1 lệnh là có ngay 1 link tạm `https://xxx.trycloudflare.com`:
+
+```bash
+docker run --rm --network 3proxy-vpn-gate_default cloudflare/cloudflared:latest tunnel --url http://proxy-vpn-gate:8080
+```
+
+Nó sẽ in ra 1 link `https://xxx.trycloudflare.com` — mở link đó là vào web (vẫn hỏi `admin` / `WEB_PASSWORD`). **Tắt lệnh (Ctrl+C) là mất link**, lần chạy sau ra link khác. Chỉ dùng để thử nhanh, không dùng lâu dài.
+
+Lưu ý: tên network `3proxy-vpn-gate_default` có thể khác trên máy bạn — kiểm tra bằng `docker network ls` và thay cho đúng. Nếu không muốn dính tới network Docker thì chạy trên cùng VM với URL là IP LAN cũng được:
+
+```bash
+docker run --rm cloudflare/cloudflared:latest tunnel --url http://192.168.1.20:8080
+```
+
+### 9.6. Lỗi hay gặp
+
+- `failed to authenticate` trong log cloudflared → token sai hoặc đã hết hạn / bị xóa. Vào dashboard Cloudflare > Tunnels > tunnel của bạn > **Configure** > tạo lại token mới, dán lại vào `.env` rồi `docker compose --profile tunnel up -d`.
+- Mở link báo Cloudflare **1033** / **502 Bad Gateway** → hostname chưa trỏ đúng service. Kiểm tra lại Public Hostname ở dashboard: Service Type phải là `HTTP`, URL phải là `proxy-vpn-gate:8080` (đúng tên service, đúng cổng 8080). Kiểm tra container web có đang chạy không: `docker ps` phải thấy `3proxy-vpn-gate` đang `Up`.
+- Tunnel chạy nhưng web vẫn hỏi mật khẩu → **đó là đúng**, không phải lỗi tunnel. Đó là auth của web (`admin` / `WEB_PASSWORD`), nhập đúng là vào.
+- `docker compose --profile tunnel up -d` báo `TUNNEL_TOKEN` trống / cloudflared thoát ngay → chưa điền `TUNNEL_TOKEN` trong `.env`, hoặc file `.env` không nằm cùng thư mục `docker-compose.yml`. Điền token rồi chạy lại.
+- Nhắc lại: **KHÔNG mở proxy 3128/1080 qua tunnel này.** Cloudflare Tunnel free không chạy được proxy TCP, có tunnel cũng không dùng được proxy qua đó — proxy vẫn đi bằng IP LAN/VPS trực tiếp.

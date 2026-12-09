@@ -1,7 +1,11 @@
 # 1 docker duy nhat: 3proxy (3128/1080) -> OpenVPN VPN Gate / V2Ray / Direct (doi IP ra ngoai)
 # + Web doi che do + server (8080) + Bot Telegram bao luu luong 10 phut/lan.
+# + Cloudflare Tunnel (tuy chon, profile "tunnel") de mo web 8080 ra Internet
+#   ma khong can mo port router - chi tunnel web, KHONG tunnel proxy 3128/1080.
 # Chay: cp .env.example .env  (dien PROXY_PASSWORD, BOT_TOKEN, CHAT_ID)
 #       docker compose up -d --build
+# Bat tunnel: dien TUNNEL_TOKEN trong .env roi chay
+#       docker compose --profile tunnel up -d
 #
 # LUU Y: container can /dev/net/tun de OpenVPN tao interface tun0.
 # Hau het VPS KVM deu co. OpenVZ / LXC co the khong cho tao tun,
@@ -30,3 +34,20 @@ services:
       - /dev/net/tun
     sysctls:
       net.ipv4.ip_forward: "1"
+
+  # Cloudflare Tunnel - CHI mo web 8080 ra Internet, KHONG mo proxy 3128/1080.
+  # Service nay nam trong profile "tunnel" nen `docker compose up -d` binh
+  # thuong se KHONG chay no. Muon bat tunnel (xem README muc 9):
+  #   1. Dien TUNNEL_TOKEN trong .env (lay o Cloudflare Zero Trust).
+  #   2. Chay: docker compose --profile tunnel up -d
+  # cloudflared chay trong cung network compose nen noi toi web bang ten
+  # service `proxy-vpn-gate:8080` (khong dung localhost hay IP LAN).
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: 3proxy-vpn-gate-cloudflared
+    profiles:
+      - tunnel
+    restart: unless-stopped
+    depends_on:
+      - proxy-vpn-gate
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
