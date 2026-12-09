@@ -8,6 +8,7 @@ duoc (sai dinh dang, logformat bi bo) thi doi sang dem qua
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date
 from pathlib import Path
@@ -92,9 +93,22 @@ def get_ip_direct():
     return None
 
 
-def get_ip_via_proxy(proxy_host="127.0.0.1", proxy_port=3128):
-    """IP ra ngoai sau khi di qua 3proxy -> OpenVPN VPN Gate (IP cua server VPN Gate)."""
-    proxy = "http://%s:%d" % (proxy_host, proxy_port)
+def get_ip_via_proxy(proxy_host="127.0.0.1", proxy_port=3128,
+                     username=None, password=None):
+    """IP ra ngoai sau khi di qua 3proxy -> OpenVPN VPN Gate (IP cua server VPN Gate).
+
+    3proxy cau hinh `auth strong` nen phai kem tai khoan (username/password),
+    khong thi 3proxy tra 407 va khong lay duoc IP. Userinfo duoc quote
+    (safe="") de ky tu dac biet trong mat khau (@ : / ...) khong pha URL.
+    Khong truyen auth thi van chay nhu cu (URL khong co userinfo).
+    """
+    if username:
+        userinfo = urllib.parse.quote(str(username), safe="")
+        if password:
+            userinfo += ":" + urllib.parse.quote(str(password), safe="")
+        proxy = "http://%s@%s:%d" % (userinfo, proxy_host, proxy_port)
+    else:
+        proxy = "http://%s:%d" % (proxy_host, proxy_port)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     for url in IP_URLS:

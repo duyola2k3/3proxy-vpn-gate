@@ -18,9 +18,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 import traffic as traffic_mod
 import main as main_mod
 
-# Mock IP: khong goi mang that trong test
-traffic_mod.get_ip_direct = lambda: "103.1.2.3"
-traffic_mod.get_ip_via_proxy = lambda: "203.0.113.99"
+# Mock IP: khong goi mang that trong test. Mock trong setUp/tearDown
+# (khong mock o tam module) de khong o nhiem test file khac dung chung
+# module traffic (vd test_ip_auth can ham that).
 
 OVPN_TEXT = ("client\ndev tun\nproto udp\nremote 203.0.113.10 1194\n"
              "resolv-retry infinite\nnobind\npersist-key\npersist-tun\n")
@@ -41,6 +41,10 @@ def _vg_server(sid="vg-public-vpn-xxx.opengw.net"):
 
 class _Base(unittest.TestCase):
     def setUp(self):
+        self._orig_direct = traffic_mod.get_ip_direct
+        self._orig_via_proxy = traffic_mod.get_ip_via_proxy
+        traffic_mod.get_ip_direct = lambda: "103.1.2.3"
+        traffic_mod.get_ip_via_proxy = lambda *a, **k: "203.0.113.99"
         self.tmp = tempfile.TemporaryDirectory()
         main_mod.DATA_DIR = main_mod.Path(self.tmp.name)
         main_mod.LOGS_DIR = main_mod.DATA_DIR / "logs"
@@ -57,6 +61,8 @@ class _Base(unittest.TestCase):
         main_mod.OPENVPN_LOG = main_mod.LOGS_DIR / "openvpn.log"
 
     def tearDown(self):
+        traffic_mod.get_ip_direct = self._orig_direct
+        traffic_mod.get_ip_via_proxy = self._orig_via_proxy
         self.tmp.cleanup()
 
     def _mgr_with(self, servers, state=None):

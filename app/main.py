@@ -421,7 +421,8 @@ class Manager:
             self.openvpn_proc = None
             return False
         if self.proxy_proc is not None and self.proxy_proc.poll() is None:
-            ip = traffic_mod.get_ip_via_proxy()
+            ip = traffic_mod.get_ip_via_proxy(username=PROXY_LOGIN,
+                                              password=PROXY_PASSWORD)
             if ip:
                 log("OpenVPN len, IP qua proxy: %s" % ip)
             else:
@@ -541,7 +542,8 @@ class Manager:
                 pass
         try:
             if self.mode in ("vpn", "v2ray") and self.active_server():
-                self.ip_cache["exit"] = traffic_mod.get_ip_via_proxy()
+                self.ip_cache["exit"] = traffic_mod.get_ip_via_proxy(
+                    username=PROXY_LOGIN, password=PROXY_PASSWORD)
             else:
                 self.ip_cache["exit"] = self.ip_cache.get("direct")
         except Exception:

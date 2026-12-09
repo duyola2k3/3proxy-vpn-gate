@@ -1,8 +1,9 @@
 # 3proxy + VPN Gate + V2Ray trong 1 Docker — đổi IP ra ngoài, web đổi chế độ/server, bot báo lưu lượng 10 phút/lần
 
-**Phiên bản: v2.1.0**
+**Phiên bản: v2.2.0**
 
 Changelog:
+- **v2.2.0** — Sửa IP ra ngoài báo "?" trong tin Telegram: `get_ip_via_proxy()` giờ kèm tài khoản proxy (trước đây 3proxy `auth strong` trả 407 nên không lấy được IP). Sửa web kẹt ở "Đang tải..." khi qua Cloudflare Tunnel: JS báo lỗi 401 rõ ràng thay vì im lặng, nút bấm nào lỗi cũng hiện thông báo, server trả header `Connection: close` để không kẹt keep-alive qua tunnel.
 - **v2.1.0** — Thêm Cloudflare Tunnel (profile `tunnel`) để mở web 8080 ra Internet mà không cần mở port router. Chỉ tunnel web, không tunnel proxy 3128/1080.
 - **v2.0.0** — Gộp V2Ray vào cùng docker với VPN Gate: 3 chế độ vpn / v2ray / direct, chỉ 1 chạy tại 1 thời điểm.
 - **v1.0.0** — 3proxy + VPN Gate (OpenVPN), web đổi server, bot Telegram báo lưu lượng 10 phút/lần.
@@ -162,6 +163,7 @@ Muốn chép sẵn server từ trước: copy `servers.example.json` thành `dat
 - `v2ray test` báo lỗi Reality/TLS → kiểm tra `sni`, `pbk`, `fp` trong link; Reality bắt buộc có `pbk`.
 - Không nhận tin Telegram → kiểm tra đã `/start` với bot chưa, `CHAT_ID` đúng chưa; bấm **Gửi báo cáo Telegram ngay** trên web để test; xem log container.
 - Đổi chế độ/server xong proxy chậm vài giây → bình thường, OpenVPN/V2Ray đang bắt tay lại với server mới.
+- Web mở được nhưng kẹt ở "Đang tải..." / bấm nút không phản hồi → hết phiên đăng nhập hoặc chưa đăng nhập (web trả 401, bản cũ im lặng nên trang kẹt). Tải lại trang (F5), đăng nhập lại `admin` / mật khẩu web; nếu vẫn kẹt thì xem ô **Nhật ký** cuối trang — bản v2.2.0 đã hiện lỗi rõ ở đó thay vì im lặng. Kiểm tra nhanh trên VM: `curl -u admin:<mat-khau-web> http://127.0.0.1:8080/api/status` phải ra JSON có `mode`/`ip_exit` (thay `<mat-khau-web>` bằng mật khẩu thật, đừng gửi qua chat).
 
 ## 8. Bảo mật
 

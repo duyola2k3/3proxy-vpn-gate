@@ -98,6 +98,8 @@ async function api(path, body){
   const r = await fetch(path, {method: body ? 'POST' : 'GET',
     headers: {'Content-Type':'application/json'},
     body: body ? JSON.stringify(body) : undefined});
+  if(r.status===401) throw new Error('Chưa đăng nhập (401) - tải lại trang và đăng nhập admin/mật khẩu web');
+  if(!r.ok){const t=await r.text(); throw new Error('Lỗi HTTP '+r.status+(t?': '+t.slice(0,200):''))}
   return r.json();
 }
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
@@ -143,7 +145,7 @@ async function load(){
     sel.value = cur;
     renderServers();
     renderV2();
-  }catch(e){say('Khong noi duoc web: '+e)}
+  }catch(e){say('Khong noi duoc web: '+e); document.getElementById('active').textContent = 'Lỗi tải trạng thái: '+e.message}
 }
 function renderServers(){
   if(!lastStatus) return;
@@ -179,28 +181,28 @@ function renderV2(){
     '<button class="danger" onclick="del(\''+s.id+'\')">Xoa</button></div></td></tr>').join('')
     || '<tr><td colspan="5">Chua co server V2Ray nao - dan link o muc Them server V2Ray.</td></tr>';
 }
-async function sw(id){say('Dang doi server (OpenVPN can toi 30s)...'); const r=await api('/api/switch',{id}); say(r.message||r.error||JSON.stringify(r)); load()}
-async function del(id){if(!confirm('Xoa server nay?'))return; const r=await api('/api/delete',{id}); say(r.message||r.error||''); load()}
-async function test(id){say('Dang test ket noi...'); const r=await api('/api/test',{id}); say(r.message||r.error||JSON.stringify(r)); load()}
+async function sw(id){try{say('Dang doi server (OpenVPN can toi 30s)...'); const r=await api('/api/switch',{id}); say(r.message||r.error||JSON.stringify(r)); load()}catch(e){say('Lỗi: '+e.message)}}
+async function del(id){if(!confirm('Xoa server nay?'))return; try{const r=await api('/api/delete',{id}); say(r.message||r.error||''); load()}catch(e){say('Lỗi: '+e.message)}}
+async function test(id){try{say('Dang test ket noi...'); const r=await api('/api/test',{id}); say(r.message||r.error||JSON.stringify(r)); load()}catch(e){say('Lỗi: '+e.message)}}
 async function addServer(){
   const link=document.getElementById('link').value.trim();
   const name=document.getElementById('sname').value.trim();
   if(!link){say('Chua dan link V2Ray.'); return}
-  say('Dang them...'); const r=await api('/api/add',{link,name});
-  say(r.message||r.error||''); document.getElementById('link').value=''; load()}
+  try{say('Dang them...'); const r=await api('/api/add',{link,name});
+  say(r.message||r.error||''); document.getElementById('link').value=''; load()}catch(e){say('Lỗi: '+e.message)}}
 async function subUpdate(){
-  say('Dang tai subscription...'); const r=await api('/api/sub-update',{url:document.getElementById('suburl').value.trim()});
-  say(r.message||r.error||''); load()}
+  try{say('Dang tai subscription...'); const r=await api('/api/sub-update',{url:document.getElementById('suburl').value.trim()});
+  say(r.message||r.error||''); load()}catch(e){say('Lỗi: '+e.message)}}
 async function addOvpn(){
   const text=document.getElementById('ovpn').value.trim();
   const name=document.getElementById('ovpnname').value.trim();
   if(!text){say('Chua dan noi dung file .ovpn.'); return}
-  say('Dang them...'); const r=await api('/api/add-ovpn',{text,name});
-  say(r.message||r.error||''); document.getElementById('ovpn').value=''; load()}
-async function refreshList(){say('Dang tai danh sach VPN Gate...'); const r=await api('/api/refresh-list',{}); say(r.message||r.error||''); load()}
-async function randomServer(){say('Dang chon ngau nhien server tot...'); const r=await api('/api/random',{}); say(r.message||r.error||''); load()}
-async function setMode(m){say('Dang doi che do...'); const r=await api('/api/mode',{mode:m}); say(r.message||r.error||''); load()}
-async function notifyNow(){say('Dang gui bao cao...'); const r=await api('/api/notify-now',{}); say(r.message||r.error||''); load()}
+  try{say('Dang them...'); const r=await api('/api/add-ovpn',{text,name});
+  say(r.message||r.error||''); document.getElementById('ovpn').value=''; load()}catch(e){say('Lỗi: '+e.message)}}
+async function refreshList(){try{say('Dang tai danh sach VPN Gate...'); const r=await api('/api/refresh-list',{}); say(r.message||r.error||''); load()}catch(e){say('Lỗi: '+e.message)}}
+async function randomServer(){try{say('Dang chon ngau nhien server tot...'); const r=await api('/api/random',{}); say(r.message||r.error||''); load()}catch(e){say('Lỗi: '+e.message)}}
+async function setMode(m){try{say('Dang doi che do...'); const r=await api('/api/mode',{mode:m}); say(r.message||r.error||''); load()}catch(e){say('Lỗi: '+e.message)}}
+async function notifyNow(){try{say('Dang gui bao cao...'); const r=await api('/api/notify-now',{}); say(r.message||r.error||''); load()}catch(e){say('Lỗi: '+e.message)}}
 load(); setInterval(load, 10000);
 </script></body></html>
 """
@@ -231,6 +233,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        # Dong ket noi sau moi response: tranh kẹt keep-alive khi di qua
+        # cloudflared / proxy (HTTP/1.1 mac dinh giu ket noi).
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -250,6 +255,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="3proxy-vpn-gate"')
             self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
             self.end_headers()
             return
         if self.path in ("/", "/index.html"):
@@ -267,6 +273,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="3proxy-vpn-gate"')
             self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
             self.end_headers()
             return
         body = self._read_json()
