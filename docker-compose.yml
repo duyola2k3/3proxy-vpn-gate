@@ -1,0 +1,29 @@
+# 1 docker duy nhat: 3proxy (3128/1080) -> OpenVPN VPN Gate (doi IP ra ngoai)
+# + Web doi server (8080) + Bot Telegram bao luu luong 10 phut/lan.
+# Chay: cp .env.example .env  (dien PROXY_PASSWORD, BOT_TOKEN, CHAT_ID)
+#       docker compose up -d --build
+#
+# LUU Y: container can /dev/net/tun de OpenVPN tao interface tun0.
+# Hau het VPS KVM deu co. OpenVZ / LXC co the khong cho tao tun,
+# luc do OpenVPN se bao loi va container chi chay 3proxy bang IP VPS.
+services:
+  proxy-vpn-gate:
+    build: .
+    container_name: 3proxy-vpn-gate
+    restart: unless-stopped
+    ports:
+      - "3128:3128/tcp"
+      - "1080:1080/tcp"
+      - "${WEB_PORT:-8080}:8080/tcp"
+    env_file:
+      - .env
+    environment:
+      WEB_PORT: ${WEB_PORT:-8080}
+    volumes:
+      - ./data:/data
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
