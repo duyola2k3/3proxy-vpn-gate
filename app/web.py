@@ -1,5 +1,5 @@
-"""Web quan ly: doi server VPN Gate, them/xoa server .ovpn, xem luu luong + IP.
-Chi dung http.server cua Python stdlib, khong can Flask.
+"""Web quan ly: doi che do VPN Gate / V2Ray / Direct, doi server, them/xoa
+server, xem luu luong + IP. Chi dung http.server cua Python stdlib.
 Bao mat: neu dat WEB_PASSWORD thi web hoi Basic Auth (user: admin).
 """
 import base64
@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PAGE = """<!doctype html>
 <html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>3proxy + VPN Gate</title>
+<title>3proxy + VPN Gate + V2Ray</title>
 <style>
 *{box-sizing:border-box}
 body{font-family:system-ui,Arial,sans-serif;background:#111827;color:#e5e7eb;margin:0;padding:14px;max-width:960px}
@@ -19,7 +19,6 @@ h1{font-size:22px;margin:0 0 4px}.sub{color:#9ca3af;font-size:13px;margin-bottom
 .card{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:14px;margin-bottom:14px}
 .card h2{font-size:16px;margin:0 0 10px}
 .big{font-size:20px;font-weight:800;word-break:break-all}
-.big .flag{font-size:22px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .box{background:#111827;border:1px solid #374151;border-radius:8px;padding:10px}
 .box .k{font-size:12px;color:#9ca3af}.box .v{font-size:16px;font-weight:700;margin-top:2px;word-break:break-all}
@@ -35,27 +34,32 @@ textarea{min-height:120px;font-family:monospace;font-size:13px}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 #msg{white-space:pre-wrap;background:#111827;border:1px solid #374151;border-radius:8px;padding:10px;min-height:20px;font-size:13px}
 .badge{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;background:#14532d;font-weight:700}
-.badge.off{background:#7f1d1d}.badge.direct{background:#713f12}
+.badge.off{background:#7f1d1d}.badge.direct{background:#713f12}.badge.v2ray{background:#1e40af}
 small{color:#9ca3af}
 .searchrow{display:flex;gap:8px}.searchrow input{flex:2}.searchrow select{flex:1}
+.modebtn.on{outline:3px solid #22c55e}
 </style></head><body>
-<h1>3proxy + VPN Gate</h1>
-<div class="sub">Proxy HTTP <b>3128</b> / SOCKS5 <b>1080</b> &rarr; OpenVPN (VPN Gate, mien phi) &rarr; IP server VPN Gate.
-Trang tu cap nhat moi 10 giay.</div>
+<h1>3proxy + VPN Gate + V2Ray</h1>
+<div class="sub">Proxy HTTP <b>3128</b> / SOCKS5 <b>1080</b> &rarr; VPN Gate (mien phi) / V2Ray / Direct.
+Chon che do la IP ra ngoai doi theo. Trang tu cap nhat moi 10 giay.</div>
 
 <div class="card"><h2>Dang chay</h2>
 <div class="big" id="active">Dang tai...</div>
-<div style="margin:6px 0 10px"><span id="mode"></span> <span id="vpnstate"></span></div>
+<div style="margin:6px 0 10px"><span id="mode"></span> <span id="runstate"></span></div>
 <div class="grid" id="status"></div>
-<div class="row" style="margin-top:12px">
-<button class="bigbtn green" onclick="randomServer()">🎲 Doi ngau nhien</button>
-<button class="bigbtn" onclick="randomSameCountry()">🔁 Doi server khac cung nuoc</button>
+<h2 style="margin-top:14px">Che do</h2>
+<div class="row">
+<button class="bigbtn modebtn" id="btn-vpn" onclick="setMode('vpn')">🛡 Dung VPN Gate</button>
+<button class="bigbtn modebtn" id="btn-v2ray" onclick="setMode('v2ray')">🚀 Dung V2Ray</button>
+<button class="bigbtn modebtn" id="btn-direct" onclick="setMode('direct')">⏹ Di thang IP VPS</button>
+</div>
+<div class="row" style="margin-top:10px">
+<button class="bigbtn green" onclick="randomServer()">🎲 Doi ngau nhien (VPN Gate)</button>
 <button class="bigbtn sec" onclick="refreshList()">🔄 Lam moi danh sach VPN Gate</button>
-<button class="bigbtn sec" onclick="setMode('direct')">⏹ Dung VPN (Direct, IP VPS)</button>
 <button class="bigbtn sec" onclick="notifyNow()">📨 Gui bao cao Telegram ngay</button>
 </div></div>
 
-<div class="card"><h2>Server VPN Gate</h2>
+<div class="card"><h2>1. Server VPN Gate</h2>
 <div class="searchrow">
 <input id="q" placeholder="Tim theo quoc gia / IP / ten server..." oninput="renderServers()">
 <select id="country" onchange="renderServers()"><option value="">Tat ca quoc gia</option></select>
@@ -64,7 +68,21 @@ Trang tu cap nhat moi 10 giay.</div>
 <table><thead><tr><th>Quoc gia</th><th>IP</th><th>Ping</th><th>Toc do</th><th>Phien</th><th></th></tr></thead>
 <tbody id="servers"></tbody></table></div>
 
-<div class="card"><h2>Them server rieng (.ovpn)</h2>
+<div class="card"><h2>2. Server V2Ray</h2>
+<table><thead><tr><th>Ten</th><th>Loai</th><th>Dia chi</th><th>Trang thai</th><th></th></tr></thead>
+<tbody id="v2servers"></tbody></table>
+<h2 style="margin-top:14px">Them server V2Ray</h2>
+<small>Dan link vmess://, vless://, trojan:// hoac ss:// (lay tu nha cung cap / sub).
+Dung gui link qua chat, dan thang vao day.</small>
+<input id="link" placeholder="vless://uuid@host:443?security=tls&type=ws#Ten server">
+<input id="sname" placeholder="Ten hien thi (de trong thi lay theo link)">
+<div class="row"><button onclick="addServer()">Them server V2Ray</button></div>
+<h2 style="margin-top:14px">Subscription V2Ray</h2>
+<input id="suburl" placeholder="https://sub.example.com/xxxx (de trong = dung SUB_URL trong .env)">
+<div class="row"><button class="sec" onclick="subUpdate()">Cap nhat tu subscription</button></div>
+</div>
+
+<div class="card"><h2>3. Server rieng (.ovpn)</h2>
 <small>Dan nguyen noi dung file .ovpn cua ban vao day (ke ca file cua nha cung cap OpenVPN khac).
 Dung gui file .ovpn chua mat khau qua chat, dan thang vao web nay.</small>
 <textarea id="ovpn" placeholder="client&#10;dev tun&#10;proto udp&#10;remote may-chu-cua-ban 1194&#10;..."></textarea>
@@ -98,32 +116,40 @@ async function load(){
     lastStatus = st;
     const t = st.traffic || {};
     document.getElementById('active').textContent = st.active_name || '--';
-    document.getElementById('mode').innerHTML = st.mode==='direct'
-      ? '<span class="badge direct">Dang di thang, khong qua VPN</span>'
-      : '<span class="badge">Dang qua VPN Gate</span>';
-    document.getElementById('vpnstate').innerHTML =
+    const modeBadge = st.mode==='direct'
+      ? '<span class="badge direct">Direct - IP VPS</span>'
+      : st.mode==='v2ray'
+        ? '<span class="badge v2ray">Dang qua V2Ray</span>'
+        : '<span class="badge">Dang qua VPN Gate</span>';
+    document.getElementById('mode').innerHTML = modeBadge;
+    document.getElementById('runstate').innerHTML =
       (st.vpn_running?'<span class="badge">VPN: chay</span>':'<span class="badge off">VPN: dung</span>')+' '+
+      (st.v2ray_running?'<span class="badge v2ray">V2Ray: chay</span>':'<span class="badge off">V2Ray: dung</span>')+' '+
       (st.proxy_running?'<span class="badge">3proxy: chay</span>':'<span class="badge off">3proxy: dung</span>');
     document.getElementById('status').innerHTML =
+      box('Che do', esc(st.mode_label||st.mode)) +
       box('IP VPS (truc tiep)', esc(st.ip_direct||'?')) +
-      box('IP ra ngoai (qua VPN)', esc(st.ip_exit||'?')) +
+      box('IP ra ngoai', esc(st.ip_exit||'?')) +
       box('Luu luong 10p qua', esc(t.last10m||'?')) +
       box('Luu luong hom nay', esc(t.today||'?')) +
       box('Tong cong', esc(t.total||'?')) +
       box('Bao cao Telegram', 'moi '+Math.round((st.notify_interval||600)/60)+' phut');
+    for(const m of ['vpn','v2ray','direct'])
+      document.getElementById('btn-'+m).classList.toggle('on', st.mode===m);
     const sel = document.getElementById('country');
     const cur = sel.value;
     sel.innerHTML = '<option value="">Tat ca quoc gia</option>' +
       (st.countries||[]).map(c=>'<option value="'+esc(c)+'">'+esc(c)+'</option>').join('');
     sel.value = cur;
     renderServers();
+    renderV2();
   }catch(e){say('Khong noi duoc web: '+e)}
 }
 function renderServers(){
   if(!lastStatus) return;
   const q = (document.getElementById('q').value||'').toLowerCase();
   const c = document.getElementById('country').value;
-  const all = lastStatus.servers||[];
+  const all = (lastStatus.servers||[]).filter(s=>s.type==='vpngate'||s.type==='custom-ovpn'||s.type==='custom');
   const list = all.filter(s=>{
     if(c && s.country_long!==c) return false;
     if(!q) return true;
@@ -141,9 +167,30 @@ function renderServers(){
     '<button class="danger" onclick="del(\''+s.id+'\')">Xoa</button></div></td></tr>').join('')
     || '<tr><td colspan="6">Chua co server nao - bam "Lam moi danh sach VPN Gate".</td></tr>';
 }
+function renderV2(){
+  if(!lastStatus) return;
+  const list = (lastStatus.servers||[]).filter(s=>s.type==='v2ray');
+  document.getElementById('v2servers').innerHTML = list.map(s =>
+    '<tr class="'+(s.id===lastStatus.active_id?'active':'')+'"><td>'+esc(s.name)+'</td><td>'+esc(s.protocol||'')+
+    '</td><td>'+esc(s.address)+':'+esc(s.port)+'</td><td>'+(s.id===lastStatus.active_id?'Dang dung':'')+
+    (s.latency_ms!=null?' ('+s.latency_ms+'ms)':'')+'</td><td><div class="row">'+
+    (s.id===lastStatus.active_id?'':'<button onclick="sw(\''+s.id+'\')">Doi sang</button>')+
+    '<button class="sec" onclick="test(\''+s.id+'\')">Test</button>'+
+    '<button class="danger" onclick="del(\''+s.id+'\')">Xoa</button></div></td></tr>').join('')
+    || '<tr><td colspan="5">Chua co server V2Ray nao - dan link o muc Them server V2Ray.</td></tr>';
+}
 async function sw(id){say('Dang doi server (OpenVPN can toi 30s)...'); const r=await api('/api/switch',{id}); say(r.message||r.error||JSON.stringify(r)); load()}
 async function del(id){if(!confirm('Xoa server nay?'))return; const r=await api('/api/delete',{id}); say(r.message||r.error||''); load()}
 async function test(id){say('Dang test ket noi...'); const r=await api('/api/test',{id}); say(r.message||r.error||JSON.stringify(r)); load()}
+async function addServer(){
+  const link=document.getElementById('link').value.trim();
+  const name=document.getElementById('sname').value.trim();
+  if(!link){say('Chua dan link V2Ray.'); return}
+  say('Dang them...'); const r=await api('/api/add',{link,name});
+  say(r.message||r.error||''); document.getElementById('link').value=''; load()}
+async function subUpdate(){
+  say('Dang tai subscription...'); const r=await api('/api/sub-update',{url:document.getElementById('suburl').value.trim()});
+  say(r.message||r.error||''); load()}
 async function addOvpn(){
   const text=document.getElementById('ovpn').value.trim();
   const name=document.getElementById('ovpnname').value.trim();
@@ -152,10 +199,6 @@ async function addOvpn(){
   say(r.message||r.error||''); document.getElementById('ovpn').value=''; load()}
 async function refreshList(){say('Dang tai danh sach VPN Gate...'); const r=await api('/api/refresh-list',{}); say(r.message||r.error||''); load()}
 async function randomServer(){say('Dang chon ngau nhien server tot...'); const r=await api('/api/random',{}); say(r.message||r.error||''); load()}
-async function randomSameCountry(){
-  const c = lastStatus ? lastStatus.active_country : '';
-  if(!c){say('Chua co server nao dang chay de lay nuoc.'); return}
-  say('Dang doi server khac o '+c+'...'); const r=await api('/api/random',{country:c}); say(r.message||r.error||''); load()}
 async function setMode(m){say('Dang doi che do...'); const r=await api('/api/mode',{mode:m}); say(r.message||r.error||''); load()}
 async function notifyNow(){say('Dang gui bao cao...'); const r=await api('/api/notify-now',{}); say(r.message||r.error||''); load()}
 load(); setInterval(load, 10000);
@@ -229,7 +272,10 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         m = self.manager
         try:
-            if self.path == "/api/add-ovpn":
+            if self.path == "/api/add":
+                ok, msg = m.add_v2ray_server(body.get("link", ""), body.get("name", ""))
+                self._send_json({"ok": ok, "message": msg} if ok else {"ok": False, "error": msg})
+            elif self.path == "/api/add-ovpn":
                 ok, msg = m.add_ovpn(body.get("text", ""), body.get("name", ""))
                 self._send_json({"ok": ok, "message": msg} if ok else {"ok": False, "error": msg})
             elif self.path == "/api/switch":
@@ -242,6 +288,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(m.test_server(body.get("id", "")))
             elif self.path == "/api/mode":
                 ok, msg = m.set_mode(body.get("mode", ""))
+                self._send_json({"ok": ok, "message": msg} if ok else {"ok": False, "error": msg})
+            elif self.path == "/api/sub-update":
+                ok, msg = m.update_from_sub(body.get("url") or None)
                 self._send_json({"ok": ok, "message": msg} if ok else {"ok": False, "error": msg})
             elif self.path == "/api/refresh-list":
                 ok, msg = m.refresh_list()

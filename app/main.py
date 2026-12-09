@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Quan ly 1 container: 3proxy -> OpenVPN (VPN Gate) -> IP server VPN Gate.
-- Khoi dong 3proxy (3128/1080) + openvpn (tun0, redirect-gateway) + web (8080)
-- Web doi server: ghi file .ovpn moi, restart openvpn, kiem tra IP ra ngoai
-- Bot Telegram: bao luu luong 3proxy moi NOTIFY_INTERVAL giay (mac dinh 600 = 10 phut)
-Chi dung Python stdlib.
+"""Quan ly 1 container: 3proxy -> OpenVPN (VPN Gate) / V2Ray / Direct.
+- 3 che do, chi 1 che do chay tai 1 thoi diem:
+  * vpn:    3proxy -> OpenVPN tun0 (VPN Gate) -> IP server VPN Gate
+  * v2ray:  3proxy -> V2Ray socks 127.0.0.1:10808 -> IP server V2Ray
+  * direct: 3proxy -> thang IP VPS (ca OpenVPN va V2Ray deu dung)
+- Web doi che do / server, bot Telegram bao luu luong moi NOTIFY_INTERVAL
+  giay (mac dinh 600 = 10 phut). Chi dung Python stdlib.
 """
 import json
 import os
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -21,17 +24,21 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import telegram as tg
 import traffic as traffic_mod
+import v2ray_lib
 import vpngate_lib
+from v2ray_lib import build_config, parse_link, parse_subscription
 from vpngate_lib import build_ovpn_file, decode_config, fetch_vpngate_list, parse_ovpn, validate_ovpn
 from web import serve_web
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 LOGS_DIR = DATA_DIR / "logs"
 VPN_DIR = DATA_DIR / "vpn"
+V2RAY_DIR = DATA_DIR / "v2ray"
 SERVERS_FILE = DATA_DIR / "servers.json"
 STATE_FILE = DATA_DIR / "state.json"
 TRAFFIC_FILE = DATA_DIR / "traffic.json"
 LAST_LIST_FILE = VPN_DIR / "last_list.json"
+V2RAY_CONFIG = V2RAY_DIR / "config.json"
 PROXY_CONF = DATA_DIR / "3proxy.conf"
 PROXY_LOG = LOGS_DIR / "3proxy.log"
 AUTH_FILE = VPN_DIR / "auth.txt"
@@ -45,15 +52,57 @@ WEB_PORT = int(os.environ.get("WEB_PORT", "8080") or 8080)
 WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "")
 NOTIFY_INTERVAL = int(os.environ.get("NOTIFY_INTERVAL", "600") or 600)
 VPNGATE_API_URL = os.environ.get("VPNGATE_API_URL", vpngate_lib.VPNGATE_API_URL).strip()
+SUB_URL = os.environ.get("SUB_URL", "").strip()
 DRY_RUN = os.environ.get("DRY_RUN", "") in ("1", "true", "yes")
 OPENVPN_BIN = os.environ.get("OPENVPN_BIN", "/usr/sbin/openvpn")
+V2RAY_BIN = os.environ.get("V2RAY_BIN", "/usr/local/bin/v2ray")
 PROXY_BIN = os.environ.get("PROXY_BIN", "/usr/local/bin/3proxy")
 
 STARTED_AT = time.time()
 
+MODES = ("vpn", "v2ray", "direct")
+# type server -> che do tuong ung
+TYPE_TO_MODE = {"vpngate": "vpn", "custom-ovpn": "vpn", "custom": "vpn",
+                "v2ray": "v2ray"}
+
 
 def log(msg):
     print("[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg), flush=True)
+
+
+def normalize_server(s):
+    """Dien type cho server cu (tuong thich nguoc).
+
+    - servers.json v1.0 (VPN Gate): khong co type, co hostname/id vg-* -> vpngate
+    - servers.json 3proxy-v2ray: khong co type, co protocol -> v2ray
+    - type "custom" (v1.0) -> "custom-ovpn"
+    """
+    if not isinstance(s, dict):
+        return s
+    t = s.get("type")
+    if t == "custom":
+        s["type"] = "custom-ovpn"
+        return s
+    if t in TYPE_TO_MODE:
+        return s
+    if s.get("protocol"):
+        s["type"] = "v2ray"
+    elif (s.get("id") or "").startswith("custom-") or s.get("config_text"):
+        # Server rieng .ovpn cu (co config_text, khong co protocol)
+        s["type"] = "custom-ovpn"
+    else:
+        s["type"] = "vpngate"
+    return s
+
+
+def server_mode(s):
+    if not s:
+        return "direct"
+    return TYPE_TO_MODE.get(s.get("type"), "vpn")
+
+
+def is_ovpn_server(s):
+    return server_mode(s) == "vpn"
 
 
 class Manager:
@@ -62,10 +111,11 @@ class Manager:
         self.web_password = WEB_PASSWORD
         self.servers = []
         self.active_id = None
-        self.mode = "vpn"  # vpn | direct
+        self.mode = "direct"  # vpn | v2ray | direct
         self.last_list_at = None
         self.last_list = []
         self.openvpn_proc = None
+        self.v2ray_proc = None
         self.proxy_proc = None
         self.traffic = traffic_mod.TrafficTracker(TRAFFIC_FILE, PROXY_LOG)
         self.ip_cache = {"direct": None, "exit": None, "at": 0}
@@ -78,7 +128,8 @@ class Manager:
     def _load(self):
         try:
             data = json.loads(SERVERS_FILE.read_text())
-            self.servers = data.get("servers", []) if isinstance(data, dict) else data
+            raw = data.get("servers", []) if isinstance(data, dict) else data
+            self.servers = [normalize_server(s) for s in raw]
         except Exception:
             self.servers = []
 
@@ -91,12 +142,24 @@ class Manager:
         try:
             st = json.loads(STATE_FILE.read_text())
             self.active_id = st.get("active_id")
-            self.mode = st.get("mode", "vpn")
+            self.mode = st.get("mode", "direct")
             self.last_list_at = st.get("last_list_at")
         except Exception:
             pass
-        if self.mode not in ("vpn", "direct"):
-            self.mode = "vpn"
+        if self.mode not in MODES:
+            self.mode = "direct"
+        # active_id cu chi toi server khong dung che do da luu -> sua theo type
+        if self.active_id:
+            s = next((x for x in self.servers if x.get("id") == self.active_id), None)
+            if s is None:
+                self.active_id = None
+                self.mode = "direct"
+            elif self.mode == "direct":
+                pass
+            elif server_mode(s) != self.mode:
+                self.mode = server_mode(s)
+        if not self.active_id:
+            self.mode = "direct"
 
     def _save_state(self):
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -127,9 +190,19 @@ class Manager:
                 return s
         return None
 
+    def _find(self, sid):
+        for s in self.servers:
+            if s.get("id") == sid:
+                return s
+        return None
+
+    def mode_label(self):
+        return {"vpn": "VPN Gate", "v2ray": "V2Ray",
+                "direct": "Direct (IP VPS)"}.get(self.mode, self.mode)
+
     def active_name(self):
         if self.mode == "direct":
-            return "Direct (IP VPS, khong qua VPN Gate)"
+            return "Direct (IP VPS, khong qua VPN/V2Ray)"
         s = self.active_server()
         if not s:
             return "(chua chon server)"
@@ -140,6 +213,10 @@ class Manager:
     def active_country(self):
         s = self.active_server()
         return (s or {}).get("country_long") or ""
+
+    def active_type(self):
+        s = self.active_server()
+        return (s or {}).get("type") or ""
 
     # ---------- file .ovpn / auth ----------
     def ensure_auth(self):
@@ -160,17 +237,11 @@ class Manager:
         return VPN_DIR / ("%s.ovpn" % server.get("id"))
 
     def _ensure_ovpn(self, server):
-        """Dam bao co file .ovpn cho server, tra ve (path, loi).
-
-        - type=vpngate: dung file da co, neu chua co thi lay config tu
-          cache list gan nhat, neu khong co thi fetch lai list VPN Gate.
-        - type=custom: ghi tu server["config_text"].
-        Dong thoi dien address/port/proto tu dong remote trong .ovpn.
-        """
+        """Dam bao co file .ovpn cho server, tra ve (path, loi)."""
         if not server:
             return None, "Khong co server."
         path = self._ovpn_path(server)
-        if server.get("type") == "custom":
+        if server.get("type") in ("custom", "custom-ovpn"):
             text = server.get("config_text") or ""
             if not text:
                 return None, "Server rieng nay khong co noi dung .ovpn."
@@ -219,7 +290,13 @@ class Manager:
         self._save_servers()
         return str(path), ""
 
-    # ---------- sinh config 3proxy ----------
+    # ---------- sinh config ----------
+    def write_v2ray_config(self):
+        V2RAY_DIR.mkdir(parents=True, exist_ok=True)
+        cfg = build_config(self.active_server())
+        V2RAY_CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent=1))
+        return cfg
+
     def write_3proxy_config(self, use_logformat=True):
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         lines = [
@@ -235,8 +312,13 @@ class Manager:
             "auth strong",
             "users %s:CL:%s" % (PROXY_LOGIN, PROXY_PASSWORD),
             "allow %s" % PROXY_LOGIN,
-            # Khong co dong parent socks: luu luong di qua tun0 theo
-            # default route ma OpenVPN dat (redirect-gateway).
+        ]
+        if self.mode == "v2ray" and self.active_server():
+            # Moi luu luong 3proxy di qua V2Ray (socks trong container).
+            # Che do vpn/direct: khong co parent, luu luong di theo
+            # default route (tun0 khi VPN len, IP VPS khi direct).
+            lines.append("parent 1000 socks5 127.0.0.1 10808")
+        lines += [
             "proxy -p3128 -a",
             "socks -p1080 -a",
         ]
@@ -270,18 +352,29 @@ class Manager:
             return True
         return self._tun_up()
 
-    def start_openvpn(self):
-        """Bat OpenVPN toi server dang chon. Tra ve True neu len.
+    def v2ray_running(self):
+        if DRY_RUN:
+            return self.mode == "v2ray" and self.active_server() is not None
+        return self.v2ray_proc is not None and self.v2ray_proc.poll() is None
 
-        Doi toi da 30s de tun0 xuat hien. Neu qua 30s khong len thi
-        kill tien trinh, tra False, giu nguyen server cu (nguoi goi
-        tu khoi phuc). Khi 3proxy da chay thi thu lay IP qua proxy
-        de chac chan tunnel thong (chi canh bao neu khong lay duoc).
-        """
+    def _test_v2ray_config(self):
+        if DRY_RUN or not Path(V2RAY_BIN).exists():
+            return True, ""
+        try:
+            r = subprocess.run([V2RAY_BIN, "test", "-config", str(V2RAY_CONFIG)],
+                               capture_output=True, text=True, timeout=20)
+            if r.returncode == 0:
+                return True, ""
+            return False, (r.stderr or r.stdout or "loi khong ro")[-300:]
+        except Exception as e:
+            return False, str(e)
+
+    def start_openvpn(self):
+        """Bat OpenVPN toi server dang chon (chi khi mode=vpn)."""
         self._stop(self.openvpn_proc)
         self.openvpn_proc = None
-        if self.mode == "direct" or not self.active_server():
-            log("Che do direct / chua co server: khong chay openvpn.")
+        if self.mode != "vpn" or not self.active_server():
+            log("Khong phai che do vpn / chua co server: khong chay openvpn.")
             return True
         server = self.active_server()
         ovpn_path, err = self._ensure_ovpn(server)
@@ -327,7 +420,6 @@ class Manager:
             self._stop(self.openvpn_proc)
             self.openvpn_proc = None
             return False
-        # Tunnel len: neu 3proxy dang chay thi thu lay IP qua proxy
         if self.proxy_proc is not None and self.proxy_proc.poll() is None:
             ip = traffic_mod.get_ip_via_proxy()
             if ip:
@@ -351,6 +443,51 @@ class Manager:
         log("Canh bao: sau 10s tun0 van con (co the do route cu).")
         return False
 
+    def start_v2ray(self):
+        """Bat V2Ray toi server dang chon (chi khi mode=v2ray)."""
+        self._stop(self.v2ray_proc)
+        self.v2ray_proc = None
+        if self.mode != "v2ray" or not self.active_server():
+            log("Khong phai che do v2ray / chua co server: khong chay v2ray.")
+            return True
+        self.write_v2ray_config()
+        ok, err = self._test_v2ray_config()
+        if not ok:
+            log("Config V2Ray sai, khong khoi dong: %s" % err)
+            return False
+        if DRY_RUN:
+            log("[DRY_RUN] gia lap chay v2ray.")
+            return True
+        self.v2ray_proc = self._spawn([V2RAY_BIN, "run", "-config", str(V2RAY_CONFIG)])
+        time.sleep(1)
+        if self.v2ray_proc.poll() is not None:
+            log("V2Ray thoat ngay sau khi chay (code %s)." % self.v2ray_proc.returncode)
+            self.v2ray_proc = None
+            return False
+        log("V2Ray dang chay, server: %s" % self.active_name())
+        return True
+
+    def stop_v2ray(self):
+        self._stop(self.v2ray_proc)
+        self.v2ray_proc = None
+        return True
+
+    def _stop_tunnels(self):
+        """Dung ca OpenVPN va V2Ray (tranh double-hop khi doi che do)."""
+        self.stop_openvpn()
+        self.stop_v2ray()
+
+    def _start_tunnel(self):
+        """Bat dung tunnel theo mode hien tai. Tra ve True neu len."""
+        if self.mode == "vpn":
+            self.stop_v2ray()
+            return self.start_openvpn()
+        if self.mode == "v2ray":
+            self.stop_openvpn()
+            return self.start_v2ray()
+        self._stop_tunnels()
+        return True
+
     def start_3proxy(self):
         self._stop(self.proxy_proc)
         self.proxy_proc = None
@@ -372,23 +509,29 @@ class Manager:
 
     def start_all(self):
         if self.mode == "vpn":
-            if not self.start_openvpn():
+            if not self._start_tunnel():
                 log("OpenVPN khong len luc khoi dong - 3proxy van chay, "
                     "luu luong tam di bang IP VPS. Doi server khac tren web.")
+        elif self.mode == "v2ray":
+            if not self._start_tunnel():
+                log("V2Ray khong len luc khoi dong - 3proxy van chay. "
+                    "Kiem tra link server tren web.")
+        else:
+            self._stop_tunnels()
         self.start_3proxy()
 
     def restart_all(self):
-        if self.mode == "vpn":
-            self.start_openvpn()
-        else:
-            self.stop_openvpn()
+        self._stop_tunnels()
+        if self.mode in ("vpn", "v2ray"):
+            self._start_tunnel()
         self.start_3proxy()
 
     # ---------- IP ----------
     def refresh_ips(self):
-        # ip_direct chi cap nhat khi mode=direct hoac chua co: khi VPN
-        # dang len thi request truc tiep cung di qua VPN, khong con
-        # la IP VPS nua. IP VPS duoc cache luc khoi dong truoc khi bat VPN.
+        # ip_direct chi cap nhat khi mode=direct hoac chua co: khi VPN /
+        # V2Ray dang chay thi request truc tiep cung di qua tunnel, khong
+        # con la IP VPS nua. IP VPS duoc cache luc khoi dong truoc khi
+        # bat tunnel.
         if self.mode == "direct" or not self.ip_cache.get("direct"):
             try:
                 ip = traffic_mod.get_ip_direct()
@@ -397,7 +540,7 @@ class Manager:
             except Exception:
                 pass
         try:
-            if self.mode == "vpn" and self.active_server():
+            if self.mode in ("vpn", "v2ray") and self.active_server():
                 self.ip_cache["exit"] = traffic_mod.get_ip_via_proxy()
             else:
                 self.ip_cache["exit"] = self.ip_cache.get("direct")
@@ -413,14 +556,17 @@ class Manager:
                             if s.get("country_long")})
         return {
             "mode": self.mode,
+            "mode_label": self.mode_label(),
             "active_id": self.active_id,
             "active_name": self.active_name(),
             "active_country": self.active_country(),
+            "active_type": self.active_type(),
             "servers": [self._public(s) for s in self.servers],
             "countries": countries,
             "ip_direct": self.ip_cache.get("direct"),
             "ip_exit": self.ip_cache.get("exit"),
             "vpn_running": self.vpn_running(),
+            "v2ray_running": self.v2ray_running(),
             "proxy_running": True if DRY_RUN else (self.proxy_proc is not None and self.proxy_proc.poll() is None),
             "traffic": {
                 "today": traffic_mod.format_bytes(snap["today_total"]),
@@ -436,7 +582,8 @@ class Manager:
     @staticmethod
     def _public(s):
         return {"id": s.get("id"), "name": s.get("name"),
-                "type": s.get("type"), "hostname": s.get("hostname"),
+                "type": s.get("type"), "protocol": s.get("protocol"),
+                "hostname": s.get("hostname"),
                 "country_long": s.get("country_long"),
                 "country_short": s.get("country_short"),
                 "ip": s.get("ip"), "address": s.get("address"),
@@ -444,6 +591,7 @@ class Manager:
                 "ping": s.get("ping"), "speed": s.get("speed"),
                 "sessions": s.get("sessions"), "latency_ms": s.get("latency_ms")}
 
+    # ----- them server -----
     def add_ovpn(self, text, name=""):
         text = (text or "").strip()
         if not text:
@@ -454,10 +602,10 @@ class Manager:
         info = parse_ovpn(text)
         name = (name or "").strip() or "%s:%s" % (info["address"], info["port"])
         for old in self.servers:
-            if old.get("type") == "custom" and old.get("address") == info["address"] \
+            if old.get("type") in ("custom", "custom-ovpn") and old.get("address") == info["address"] \
                     and old.get("port") == info["port"]:
                 return False, "Server rieng nay da co roi: %s" % old.get("name")
-        server = {"id": "custom-" + uuid.uuid4().hex[:8], "type": "custom",
+        server = {"id": "custom-" + uuid.uuid4().hex[:8], "type": "custom-ovpn",
                   "name": name, "hostname": info["address"],
                   "address": info["address"], "port": info["port"],
                   "proto": info.get("proto"), "country_long": "Server rieng",
@@ -467,46 +615,112 @@ class Manager:
         with self.lock:
             self.servers.append(server)
             self._save_servers()
-            if not self.active_id and self.mode == "vpn":
+            if not self.active_id:
                 self.active_id = server["id"]
+                self.mode = "vpn"
                 self._save_state()
         if self.active_id == server["id"]:
             ok, msg = self.switch_server(server["id"])
             return ok, msg
         return True, "Da them server rieng: %s (%s:%s)" % (name, info["address"], info["port"])
 
+    def add_v2ray_server(self, link, name=""):
+        """Them server V2Ray bang link (api /api/add). Giu nguyen ban cu."""
+        try:
+            s = parse_link(link)
+        except Exception as e:
+            return False, "Link sai: %s" % e
+        s["type"] = "v2ray"
+        if name.strip():
+            s["name"] = name.strip()
+        for old in self.servers:
+            if old.get("type") == "v2ray" and old.get("address") == s["address"] \
+                    and old.get("port") == s["port"] \
+                    and old.get("uuid") == s.get("uuid"):
+                return False, "Server nay da co roi: %s" % old.get("name")
+        with self.lock:
+            self.servers.append(s)
+            self._save_servers()
+            if not self.active_id:
+                self.active_id = s["id"]
+                self.mode = "v2ray"
+                self._save_state()
+        if self.active_id == s["id"]:
+            ok, msg = self.switch_server(s["id"])
+            return ok, msg
+        return True, "Da them server V2Ray: %s (%s:%s)" % (s["name"], s["address"], s["port"])
+
+    # giu ten cu cho tuong thich
+    add_server = add_v2ray_server
+
+    def update_from_sub(self, url=None):
+        url = (url or SUB_URL or "").strip()
+        if not url:
+            return False, "Chua co link subscription (dat SUB_URL trong .env hoac dan vao o tren)."
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "proxy-vpngate/2.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                text = r.read().decode("utf-8", "ignore")
+        except Exception as e:
+            return False, "Khong tai duoc subscription: %s" % e
+        links = parse_subscription(text)
+        added = skipped = 0
+        for link in links:
+            try:
+                s = parse_link(link)
+            except Exception:
+                skipped += 1
+                continue
+            s["type"] = "v2ray"
+            if any(o.get("type") == "v2ray" and o.get("address") == s["address"]
+                   and o.get("port") == s["port"]
+                   and o.get("uuid") == s.get("uuid") for o in self.servers):
+                skipped += 1
+                continue
+            self.servers.append(s)
+            added += 1
+        self._save_servers()
+        return True, "Subscription: them %d server V2Ray moi, bo qua %d (trung/sai)." % (added, skipped)
+
+    # ----- doi / xoa / test -----
     def switch_server(self, sid):
         with self.lock:
-            target = None
-            for s in self.servers:
-                if s.get("id") == sid:
-                    target = s
-                    break
+            target = self._find(sid)
             if not target:
                 return False, "Khong tim thay server."
+            new_mode = server_mode(target)
             old_id, old_mode = self.active_id, self.mode
-            self.active_id, self.mode = sid, "vpn"
+            self.active_id, self.mode = sid, new_mode
             self._save_state()
-            if not self.start_openvpn():
+            self._stop_tunnels()
+            if not self._start_tunnel():
                 self.active_id, self.mode = old_id, old_mode
                 self._save_state()
-                if old_mode == "vpn":
-                    self.start_openvpn()
+                self._stop_tunnels()
+                if old_mode in ("vpn", "v2ray"):
+                    self._start_tunnel()
                 self.start_3proxy()
-                return False, "OpenVPN khong len voi server nay (qua 30s / server chet), da ve lai server cu."
+                label = "OpenVPN" if new_mode == "vpn" else "V2Ray"
+                return False, ("%s khong chay duoc voi server nay, da ve lai server cu."
+                               % label)
             self.start_3proxy()
             self.last_switch = time.time()
         self.refresh_ips()
-        msg = ("Da doi sang server VPN Gate: %s\nIP ra ngoai hien tai: %s"
-               % (target.get("name"), self.ip_cache.get("exit") or "?"))
-        self._send_telegram("<b>🔄 Da doi server VPN Gate</b>\nServer: %s (%s)\nIP ra ngoai: <code>%s</code>"
-                            % (self._esc(target.get("name")),
-                               self._esc(target.get("country_long") or ""),
+        label = self.mode_label()
+        msg = ("Da doi sang server %s: %s\nIP ra ngoai hien tai: %s"
+               % (label, target.get("name"), self.ip_cache.get("exit") or "?"))
+        self._send_telegram("<b>🔄 Da doi server %s</b>\nServer: %s%s\nIP ra ngoai: <code>%s</code>"
+                            % (self._esc(label), self._esc(target.get("name")),
+                               (" (%s)" % self._esc(target.get("country_long") or ""))
+                               if target.get("country_long") else "",
                                self._esc(self.ip_cache.get("exit") or "?")))
         return True, msg
 
     def delete_server(self, sid):
         with self.lock:
+            target = self._find(sid)
+            was_active = self.active_id == sid
+            old_type = (target or {}).get("type") if target else None
             self.servers = [s for s in self.servers if s.get("id") != sid]
             self._save_servers()
             try:
@@ -515,21 +729,37 @@ class Manager:
                     p.unlink()
             except Exception:
                 pass
-            if self.active_id == sid:
-                self.active_id = self.servers[0]["id"] if self.servers else None
+            if was_active:
+                same = [s for s in self.servers if s.get("type") == old_type]
+                if same:
+                    self.active_id = same[0]["id"]
+                    self.mode = server_mode(same[0])
+                elif self.servers:
+                    self.active_id = self.servers[0]["id"]
+                    self.mode = server_mode(self.servers[0])
+                else:
+                    self.active_id = None
+                    self.mode = "direct"
                 self._save_state()
                 self.restart_all()
         return True, "Da xoa server."
 
     def test_server(self, sid):
-        target = None
-        for s in self.servers:
-            if s.get("id") == sid:
-                target = s
-                break
+        target = self._find(sid)
         if not target:
             return {"ok": False, "error": "Khong tim thay server."}
-        # Dam bao biet address/port (voi server VPN Gate thi giai ma .ovpn)
+        if server_mode(target) == "v2ray":
+            t0 = time.time()
+            try:
+                sock = socket.create_connection((target["address"], int(target["port"])), timeout=5)
+                sock.close()
+                ms = int((time.time() - t0) * 1000)
+                target["latency_ms"] = ms
+                self._save_servers()
+                return {"ok": True,
+                        "message": "Ket noi duoc %s:%s trong %dms (chi test TCP, chua chac V2Ray chay dung)." % (target["address"], target["port"], ms)}
+            except Exception as e:
+                return {"ok": False, "error": "Khong noi duoc %s:%s - %s" % (target["address"], target["port"], e)}
         if not target.get("address") or not target.get("port"):
             with self.lock:
                 path, err = self._ensure_ovpn(target)
@@ -548,18 +778,38 @@ class Manager:
             return {"ok": False, "error": "Khong noi duoc %s:%s - %s" % (target["address"], target["port"], e)}
 
     def set_mode(self, mode):
-        if mode not in ("vpn", "direct"):
+        if mode not in MODES:
             return False, "Che do khong hop le."
         with self.lock:
-            if mode == "vpn" and not self.active_server():
-                return False, "Chua co server VPN Gate nao, lam moi danh sach hoac them .ovpn truoc."
-            self.mode = mode
-            self._save_state()
-            self.restart_all()
+            if mode == "direct":
+                self.mode = "direct"
+                self._save_state()
+                self.restart_all()
+            else:
+                # Tim server dung loai: uu tien server dang active neu dung loai
+                cur = self.active_server() if self.mode != "direct" else self._find(self.active_id)
+                target = None
+                if cur and server_mode(cur) == mode:
+                    target = cur
+                else:
+                    for s in self.servers:
+                        if server_mode(s) == mode:
+                            target = s
+                            break
+                if not target:
+                    if mode == "vpn":
+                        return False, "Chua co server VPN Gate nao, bam 'Doi ngau nhien' hoac 'Lam moi danh sach VPN Gate' truoc."
+                    return False, "Chua co server V2Ray nao, dan link V2Ray vao muc Server V2Ray truoc."
+                self.active_id = target["id"]
+                self.mode = mode
+                self._save_state()
+                self.restart_all()
         self.refresh_ips()
-        return True, ("Da chuyen sang di thang IP VPS (khong qua VPN Gate)."
-                      if mode == "direct" else "Da chuyen sang qua VPN Gate: %s" % self.active_name())
+        return True, ("Da chuyen sang di thang IP VPS (khong qua VPN/V2Ray)."
+                      if mode == "direct"
+                      else "Da chuyen sang %s: %s" % (self.mode_label(), self.active_name()))
 
+    # ----- VPN Gate list -----
     def _fetch_and_merge(self):
         """Fetch list VPN Gate roi merge vao self.servers. Khong lay lock
         (nguoi goi giu lock). Tra ve (ok, msg)."""
@@ -575,8 +825,6 @@ class Manager:
                 for k in ("ping", "speed", "sessions", "score", "ip",
                           "country_long", "country_short", "hostname"):
                     old[k] = item.get(k)
-                # Config moi: cap nhat, xoa file .ovpn cu (tru server dang chay)
-                # de lan doi sau giai ma lai tu config moi.
                 old["config_b64"] = item.get("config_b64", "")
                 old["config_text"] = item.get("config_text", "")
                 if old.get("id") != self.active_id:
@@ -658,10 +906,13 @@ class Manager:
         d_in, d_out = self.traffic.since_last_report()
         snap = self.traffic.snapshot()
         now = datetime.now().strftime("%H:%M %d/%m/%Y")
+        s = self.active_server()
+        country = (" (%s)" % s.get("country_long")) if s and s.get("country_long") else ""
         lines = [
             "<b>%s</b>" % self._esc(title),
             "",
-            "🖥 Server VPN Gate: <b>%s</b>" % self._esc(self.active_name()),
+            "🔀 Che do: <b>%s</b>" % self._esc(self.mode_label()),
+            "🖥 Server: <b>%s%s</b>" % (self._esc(self.active_name()), self._esc(country)),
             "🌐 IP ra ngoai: <code>%s</code>" % self._esc(self.ip_cache.get("exit") or "?"),
             "🌐 IP VPS: <code>%s</code>" % self._esc(self.ip_cache.get("direct") or "?"),
             "",
@@ -697,7 +948,7 @@ class Manager:
         time.sleep(20)
         self.refresh_ips()
         if BOT_TOKEN and CHAT_ID:
-            self._send_telegram(self.build_report("✅ 3proxy + VPN Gate da khoi dong"))
+            self._send_telegram(self.build_report("✅ 3proxy + VPN Gate + V2Ray da khoi dong"))
             self.traffic.mark_reported()
         last_report = time.time()
         while True:
@@ -725,8 +976,8 @@ def main():
     if not PROXY_PASSWORD:
         log("CANH BAO: chua dat PROXY_PASSWORD trong .env - 3proxy se dung mat khau rong!")
     mgr = Manager()
-    # Cache IP VPS truoc khi bat VPN (khi VPN len thi request truc tiep
-    # cung di qua VPN, khong con lay duoc IP VPS nua).
+    # Cache IP VPS truoc khi bat tunnel (khi tunnel len thi request truc
+    # tiep cung di qua tunnel, khong con lay duoc IP VPS nua).
     try:
         ip = traffic_mod.get_ip_direct()
         if ip:
@@ -734,26 +985,37 @@ def main():
             log("IP VPS (cache luc khoi dong): %s" % ip)
     except Exception:
         pass
+    if SUB_URL:
+        try:
+            ok, msg = mgr.update_from_sub()
+            log("Subscription V2Ray luc khoi dong: %s" % msg)
+        except Exception as e:
+            log("Subscription V2Ray loi (bo qua): %s" % e)
     if not mgr.servers:
-        ok, msg = mgr.refresh_list()
-        log("Tai danh sach VPN Gate luc khoi dong: %s" % msg)
+        try:
+            ok, msg = mgr.refresh_list()
+            log("Tai danh sach VPN Gate luc khoi dong: %s" % msg)
+        except Exception as e:
+            log("Tai danh sach VPN Gate loi (bo qua): %s" % e)
         if ok and mgr.servers and not mgr.active_id:
             mgr.active_id = mgr.servers[0]["id"]
+            mgr.mode = server_mode(mgr.servers[0])
             mgr._save_state()
     mgr.start_all()
     serve_web(mgr, WEB_PORT)
-    log("Web doi server chay o cong %d (http://<IP-VPS>:%d)" % (WEB_PORT, WEB_PORT))
+    log("Web doi che do / server chay o cong %d (http://<IP-VPS>:%d)" % (WEB_PORT, WEB_PORT))
     threading.Thread(target=mgr.notifier_loop, daemon=True).start()
 
     def _stop(signum, frame):
-        log("Nhan tin hieu dung, tat 3proxy + openvpn...")
+        log("Nhan tin hieu dung, tat 3proxy + openvpn + v2ray...")
         mgr._stop(mgr.openvpn_proc)
+        mgr._stop(mgr.v2ray_proc)
         mgr._stop(mgr.proxy_proc)
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    log("Da san sang: 3proxy 3128/1080 -> OpenVPN (VPN Gate) -> IP server.")
+    log("Da san sang: 3proxy 3128/1080 -> VPN Gate / V2Ray / Direct.")
     while True:
         time.sleep(3600)
 

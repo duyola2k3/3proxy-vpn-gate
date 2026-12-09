@@ -73,7 +73,7 @@ def read_iface_bytes():
 
 
 def _fetch_ip(url, opener=None, timeout=10):
-    req = urllib.request.Request(url, headers={"User-Agent": "proxy-vpngate/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "proxy-vpngate/2.0"})
     if opener is not None:
         with opener.open(req, timeout=timeout) as r:
             return r.read().decode("utf-8", "ignore").strip()

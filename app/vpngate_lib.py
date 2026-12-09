@@ -16,7 +16,7 @@ import io
 import urllib.request
 
 VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/"
-USER_AGENT = "proxy-vpngate/1.0"
+USER_AGENT = "proxy-vpngate/2.0"
 
 # Thu tu cot theo API VPN Gate (15 cot)
 _COLUMNS = ("hostname", "ip", "score", "ping", "speed", "country_long",
